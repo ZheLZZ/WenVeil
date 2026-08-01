@@ -1,0 +1,1 @@
+"""Programmatic DOCX fixtures."""
