@@ -216,3 +216,20 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# WenVeil local configuration, build inputs, and runtime artifacts
+.uv-cache/
+.env.*
+!.env.example
+*.key
+config/*.local.json
+config/*.local.json.tmp
+outputs/
+work/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# The generic Python template ignores PyInstaller specs; this one is source.
+!wenveil.spec
