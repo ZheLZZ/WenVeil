@@ -17,7 +17,6 @@ from wenveil.services.anonymization_service import apply_masking_strategy, apply
 from wenveil.services.document_service import export_redacted_document
 from wenveil.services.entity_manager import add_manual_entity, resolve_overlapping_occurrences
 from wenveil.services.recognition_service import (
-    CancellationToken,
     RecognitionProgress,
     RecognitionResult,
     recognize_segments,
@@ -28,7 +27,13 @@ from wenveil.utils.config import (
     local_config_status,
     save_model_config,
 )
-from wenveil.web.review_view import REVIEW_COLUMNS, apply_dataframe_edits, entities_to_dataframe
+from wenveil.web.review_view import (
+    REVIEW_COLUMNS,
+    REVIEW_MODES,
+    REVIEW_MODE_SUMMARY,
+    apply_dataframe_edits,
+    entities_to_dataframe,
+)
 from wenveil.web.state_manager import AppSession, SessionStore
 
 
@@ -585,6 +590,13 @@ def _empty_review() -> pd.DataFrame:
     return pd.DataFrame(columns=REVIEW_COLUMNS)
 
 
+def _review_dataframe(
+    session: AppSession,
+    view_mode: str = REVIEW_MODE_SUMMARY,
+) -> pd.DataFrame:
+    return entities_to_dataframe(session.entities, view_mode=view_mode)
+
+
 def _model_config(
     api_base_url: str,
     api_key: str,
@@ -781,6 +793,7 @@ def recognize_in_background(
     timeout_seconds: float,
     max_retries: int,
     thinking_mode: str,
+    view_mode: str = REVIEW_MODE_SUMMARY,
 ) -> Iterator[tuple[str, Any]]:
     try:
         session = STORE.get(session_id)
@@ -795,13 +808,12 @@ def recognize_in_background(
             max_retries,
             thinking_mode,
         )
+        session, token, job_id = STORE.begin_recognition(session_id)
     except (ValueError, ValidationError) as exc:
         yield f"❌ 配置错误：{exc}", _empty_review()
         return
 
     events: queue.Queue[tuple[str, Any]] = queue.Queue()
-    token = CancellationToken()
-    session.cancellation_token = token
 
     def progress_callback(progress: RecognitionProgress) -> None:
         events.put(("progress", progress))
@@ -825,6 +837,8 @@ def recognize_in_background(
         try:
             event, payload = events.get(timeout=0.75)
         except queue.Empty:
+            if not STORE.is_current_recognition(session_id, job_id):
+                return
             if latest_progress is not None:
                 live_elapsed = latest_progress.request_elapsed_seconds + (
                     time.monotonic() - latest_progress_at
@@ -835,34 +849,42 @@ def recognize_in_background(
                 ), gr.skip()
             continue
         if event == "progress":
+            if not STORE.is_current_recognition(session_id, job_id):
+                return
             latest_progress = payload
             latest_progress_at = time.monotonic()
-            yield _progress_text(payload), entities_to_dataframe(session.entities)
+            yield _progress_text(payload), _review_dataframe(session, view_mode)
             continue
         if event == "error":
-            yield f"❌ 识别失败：{payload}", entities_to_dataframe(session.entities)
+            if not STORE.finish_recognition(session_id, job_id):
+                return
+            yield f"❌ 识别失败：{payload}", _review_dataframe(session, view_mode)
             return
         result: RecognitionResult = payload
-        session.entities = result.validation.entities
+        if not STORE.commit_recognition(
+            session_id,
+            job_id,
+            result.validation.entities,
+        ):
+            return
         rejected = len(result.validation.rejected)
         state = "已取消，保留已完成结果" if result.cancelled else "识别完成"
         detail = f"；本地拒绝 {rejected} 条不可信结果" if rejected else ""
         yield (
             f"✅ {state}：共形成 {len(session.entities)} 个去重后的敏感词{detail}。"
             "导出时会按最终复核结果自动脱敏文件名。",
-            entities_to_dataframe(session.entities),
+            _review_dataframe(session, view_mode),
         )
         return
 
 
 def cancel_recognition(session_id: str) -> str:
     try:
-        session = STORE.get(session_id)
+        cancelled = STORE.cancel_recognition(session_id)
     except ValueError as exc:
         return f"❌ {exc}"
-    if session.cancellation_token is None:
+    if not cancelled:
         return "当前没有正在运行的识别任务。"
-    session.cancellation_token.cancel()
     return "正在取消；流式响应会立即中止，尚未返回首个响应时最迟在请求超时后停止。"
 
 
@@ -883,19 +905,27 @@ def request_program_shutdown(shutdown_callback: Callable[[], None] | None) -> st
     return "正在关闭本地服务并清理临时文件；本页面随后将无法访问。"
 
 
-def save_review(session_id: str, data: Any) -> tuple[str, pd.DataFrame]:
+def save_review(
+    session_id: str,
+    data: Any,
+    view_mode: str = REVIEW_MODE_SUMMARY,
+) -> tuple[str, pd.DataFrame]:
     try:
         session = STORE.get(session_id)
         warnings = apply_dataframe_edits(data, session.entities)
         message = "✅ 表格修改已保存到当前会话。"
         if warnings:
             message += " " + "；".join(warnings)
-        return message, entities_to_dataframe(session.entities)
+        return message, _review_dataframe(session, view_mode)
     except Exception as exc:
         return f"❌ 保存失败：{exc}", data
 
 
-def auto_resolve_conflicts(session_id: str, data: Any) -> tuple[str, pd.DataFrame]:
+def auto_resolve_conflicts(
+    session_id: str,
+    data: Any,
+    view_mode: str = REVIEW_MODE_SUMMARY,
+) -> tuple[str, pd.DataFrame]:
     try:
         session = STORE.get(session_id)
         apply_dataframe_edits(data, session.entities)
@@ -907,28 +937,39 @@ def auto_resolve_conflicts(session_id: str, data: Any) -> tuple[str, pd.DataFram
             )
         else:
             message = "✅ 当前已启用的替换项之间没有重叠，无需处理。"
-        return message, entities_to_dataframe(session.entities)
+        return message, _review_dataframe(session, view_mode)
     except Exception as exc:
         return f"❌ 自动处理失败：{exc}", data
 
 
 def filter_review(
-    session_id: str, entity_type: str, confidence: float, search: str
+    session_id: str,
+    entity_type: str,
+    confidence: float,
+    search: str,
+    view_mode: str = REVIEW_MODE_SUMMARY,
+    data: Any = None,
 ) -> pd.DataFrame:
     try:
         session = STORE.get(session_id)
+        if data is not None:
+            apply_dataframe_edits(data, session.entities)
         return entities_to_dataframe(
             session.entities,
             entity_type=entity_type,
             min_confidence=confidence,
             search=search or "",
+            view_mode=view_mode,
         )
     except ValueError:
         return _empty_review()
 
 
 def set_selection(
-    session_id: str, enabled: bool, entity_type: str = "全部"
+    session_id: str,
+    enabled: bool,
+    entity_type: str = "全部",
+    view_mode: str = REVIEW_MODE_SUMMARY,
 ) -> tuple[str, pd.DataFrame]:
     try:
         session = STORE.get(session_id)
@@ -937,12 +978,16 @@ def set_selection(
                 entity.enabled = enabled
                 for occurrence in entity.occurrences:
                     occurrence.enabled = enabled
-        return "✅ 已更新选择。", entities_to_dataframe(session.entities)
+        return "✅ 已更新选择。", _review_dataframe(session, view_mode)
     except ValueError as exc:
         return f"❌ {exc}", _empty_review()
 
 
-def use_strategy(session_id: str, strategy: str) -> tuple[str, pd.DataFrame]:
+def use_strategy(
+    session_id: str,
+    strategy: str,
+    view_mode: str = REVIEW_MODE_SUMMARY,
+) -> tuple[str, pd.DataFrame]:
     try:
         session = STORE.get(session_id)
         if strategy == "星号遮盖":
@@ -950,13 +995,17 @@ def use_strategy(session_id: str, strategy: str) -> tuple[str, pd.DataFrame]:
         elif strategy == "编号匿名化":
             apply_numbering_strategy(session.entities)
         else:
-            return "自定义替换请直接编辑表格中的“最终替换值”。", entities_to_dataframe(session.entities)
-        return f"✅ 已应用{strategy}策略。", entities_to_dataframe(session.entities)
+            return "自定义替换请直接编辑表格中的“最终替换值”。", _review_dataframe(session, view_mode)
+        return f"✅ 已应用{strategy}策略。", _review_dataframe(session, view_mode)
     except ValueError as exc:
         return f"❌ {exc}", _empty_review()
 
 
-def delete_entity(session_id: str, exact_text: str) -> tuple[str, pd.DataFrame]:
+def delete_entity(
+    session_id: str,
+    exact_text: str,
+    view_mode: str = REVIEW_MODE_SUMMARY,
+) -> tuple[str, pd.DataFrame]:
     try:
         session = STORE.get(session_id)
         before = len(session.entities)
@@ -964,7 +1013,7 @@ def delete_entity(session_id: str, exact_text: str) -> tuple[str, pd.DataFrame]:
             entity for entity in session.entities if entity.original_text != exact_text
         ]
         removed = before - len(session.entities)
-        return f"✅ 已删除 {removed} 个敏感词。", entities_to_dataframe(session.entities)
+        return f"✅ 已删除 {removed} 个敏感词。", _review_dataframe(session, view_mode)
     except ValueError as exc:
         return f"❌ {exc}", _empty_review()
 
@@ -975,6 +1024,7 @@ def manual_add(
     entity_type: str,
     replacement: str,
     segment_id: str,
+    view_mode: str = REVIEW_MODE_SUMMARY,
 ) -> tuple[str, pd.DataFrame]:
     try:
         session = STORE.get(session_id)
@@ -987,9 +1037,9 @@ def manual_add(
             segment_id=segment_id.strip() or None,
         )
         if result.rejected:
-            return "❌ " + "；".join(result.rejected), entities_to_dataframe(session.entities)
+            return "❌ " + "；".join(result.rejected), _review_dataframe(session, view_mode)
         session.entities = result.entities
-        return "✅ 已新增并定位全部匹配位置。", entities_to_dataframe(session.entities)
+        return "✅ 已新增并定位全部匹配位置。", _review_dataframe(session, view_mode)
     except Exception as exc:
         return f"❌ 新增失败：{exc}", _empty_review()
 
@@ -1182,17 +1232,24 @@ def build_app(
         ):
             gr.HTML(
                 '<div class="review-guide">'
-                '<div class="guide-item"><b><i>1</i>同词自动统一</b>相同“原始文字”共用一个最终替换值。</div>'
-                '<div class="guide-item"><b><i>2</i>位置可单独保留</b>只需取消对应行的“是否替换”。</div>'
+                '<div class="guide-item"><b><i>1</i>默认一词一行</b>相同“原始文字”汇总显示并共用替换值。</div>'
+                '<div class="guide-item"><b><i>2</i>位置仍可单独复核</b>切换到“按出现位置”后可保留某一次出现。</div>'
                 '<div class="guide-item"><b><i>3</i>冲突自动处理</b>优先保留更完整、置信度更高的实体。</div>'
                 '</div>',
                 container=False,
             )
             with gr.Row():
+                review_mode = gr.Radio(
+                    REVIEW_MODES,
+                    value=REVIEW_MODE_SUMMARY,
+                    label="复核视图",
+                    scale=2,
+                )
                 filter_type = gr.Dropdown(type_choices, value="全部", label="实体类型")
                 filter_confidence = gr.Slider(0, 1, value=0, step=0.05, label="最低置信度")
-                filter_search = gr.Textbox(label="搜索原文")
-                filter_button = gr.Button("筛选")
+            with gr.Row():
+                filter_search = gr.Textbox(label="搜索原文", scale=4)
+                filter_button = gr.Button("筛选", scale=1)
             review_table = gr.Dataframe(
                 value=_empty_review(),
                 headers=REVIEW_COLUMNS,
@@ -1310,56 +1367,84 @@ def build_app(
         )
         recognize_button.click(
             recognize_in_background,
-            inputs=[session_id, *model_inputs],
+            inputs=[session_id, *model_inputs, review_mode],
             outputs=[model_status, review_table],
         )
         cancel_button.click(cancel_recognition, inputs=session_id, outputs=model_status, queue=False)
         save_review_button.click(
-            save_review, inputs=[session_id, review_table], outputs=[review_status, review_table]
+            save_review,
+            inputs=[session_id, review_table, review_mode],
+            outputs=[review_status, review_table],
         )
         resolve_conflicts_button.click(
             auto_resolve_conflicts,
-            inputs=[session_id, review_table],
+            inputs=[session_id, review_table, review_mode],
             outputs=[review_status, review_table],
         )
         filter_button.click(
             filter_review,
-            inputs=[session_id, filter_type, filter_confidence, filter_search],
+            inputs=[
+                session_id,
+                filter_type,
+                filter_confidence,
+                filter_search,
+                review_mode,
+                review_table,
+            ],
+            outputs=review_table,
+        )
+        review_mode.change(
+            filter_review,
+            inputs=[
+                session_id,
+                filter_type,
+                filter_confidence,
+                filter_search,
+                review_mode,
+                review_table,
+            ],
             outputs=review_table,
         )
         select_all_button.click(
-            lambda sid: set_selection(sid, True),
-            inputs=session_id,
+            lambda sid, mode: set_selection(sid, True, "全部", mode),
+            inputs=[session_id, review_mode],
             outputs=[review_status, review_table],
         )
         select_none_button.click(
-            lambda sid: set_selection(sid, False),
-            inputs=session_id,
+            lambda sid, mode: set_selection(sid, False, "全部", mode),
+            inputs=[session_id, review_mode],
             outputs=[review_status, review_table],
         )
         enable_type_button.click(
-            lambda sid, kind: set_selection(sid, True, kind),
-            inputs=[session_id, select_type],
+            lambda sid, kind, mode: set_selection(sid, True, kind, mode),
+            inputs=[session_id, select_type, review_mode],
             outputs=[review_status, review_table],
         )
         disable_type_button.click(
-            lambda sid, kind: set_selection(sid, False, kind),
-            inputs=[session_id, select_type],
+            lambda sid, kind, mode: set_selection(sid, False, kind, mode),
+            inputs=[session_id, select_type, review_mode],
             outputs=[review_status, review_table],
         )
         strategy_button.click(
             use_strategy,
-            inputs=[session_id, strategy],
+            inputs=[session_id, strategy, review_mode],
             outputs=[review_status, review_table],
         )
         delete_button.click(
             delete_entity,
-            inputs=[session_id, delete_text],
+            inputs=[session_id, delete_text, review_mode],
             outputs=[review_status, review_table],
         )
         manual_button.click(
             manual_add,
-            inputs=[session_id, manual_text, manual_type, manual_replacement, manual_segment],
+            inputs=[
+                session_id,
+                manual_text,
+                manual_type,
+                manual_replacement,
+                manual_segment,
+                review_mode,
+            ],
             outputs=[review_status, review_table],
         )
         context_button.click(

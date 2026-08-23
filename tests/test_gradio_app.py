@@ -18,7 +18,9 @@ def test_gradio_blocks_builds_without_launching():
     assert "文件名（不含本机目录）" in config
     assert "来源部件" in config
     assert "自动处理重叠项" in config
-    assert "同词自动统一" in config
+    assert "默认一词一行" in config
+    assert "按敏感词汇总" in config
+    assert "按出现位置" in config
     assert "原文件永不覆盖" in config
 
 

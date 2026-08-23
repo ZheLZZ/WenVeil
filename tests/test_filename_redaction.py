@@ -71,7 +71,7 @@ def test_confirmed_filename_entities_redact_export_name(complex_docx, tmp_path):
         document.scan.segments,
     )
     review = entities_to_dataframe(result.entities)
-    assert FILENAME_PART_NAME in set(review["来源部件"])
+    assert any(FILENAME_PART_NAME in value for value in review["来源部件"])
 
     artifacts = export_redacted_document(
         document,
