@@ -60,6 +60,7 @@ def test_one_accepted_entity_discovers_same_literal_globally(complex_docx):
     )
     assert len(result.entities[0].occurrences) == 4
     assert any("全文同词匹配" in "".join(item.conflicts) for item in result.entities[0].occurrences)
+    assert not any("重叠" in warning for warning in result.warnings)
 
 
 def test_duplicates_are_merged_but_marked(complex_docx):
@@ -87,6 +88,7 @@ def test_overlapping_and_contained_entities_prefer_longer(complex_docx):
     assert not by_text["示例科技"].occurrences[0].enabled
     assert not by_text["虚构市"].occurrences[0].enabled
     assert all(entity.occurrences[0].conflicts for entity in result.entities)
+    assert any("重叠" in warning for warning in result.warnings)
 
 
 def test_build_replacements_rejects_user_reenabled_overlap(complex_docx):

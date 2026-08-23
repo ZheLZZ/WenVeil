@@ -296,6 +296,7 @@ def build_entity_manager(
         for entity in entities
         for occurrence in entity.occurrences
     ]
+    has_overlaps = False
     for index, (left_entity, left) in enumerate(all_occurrences):
         for right_entity, right in all_occurrences[index + 1 :]:
             if left.segment_id != right.segment_id:
@@ -304,6 +305,7 @@ def build_entity_manager(
                 continue
             if left.start == right.start and left.end == right.end:
                 continue
+            has_overlaps = True
             left_message = f"与“{right_entity.original_text}”范围重叠。"
             right_message = f"与“{left_entity.original_text}”范围重叠。"
             if left_message not in left.conflicts:
@@ -321,8 +323,7 @@ def build_entity_manager(
 
     if duplicate_keys:
         warnings.append(f"模型重复返回 {len(duplicate_keys)} 组实体，已合并并标记。")
-    overlap_count = sum(bool(occurrence.conflicts) for _, occurrence in all_occurrences)
-    if overlap_count:
+    if has_overlaps:
         warnings.append("发现包含或重叠实体；较长实体默认优先，其他项仍保留供复核。")
     return EntityValidationResult(entities, rejected, warnings)
 

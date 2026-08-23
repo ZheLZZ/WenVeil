@@ -20,6 +20,7 @@ class AppSession:
     document: ParsedDocument
     entities: list[ManagedEntity] = field(default_factory=list)
     cancellation_token: CancellationToken | None = None
+    recognition_job_id: str | None = None
 
 
 class SessionStore:
@@ -49,6 +50,63 @@ class SessionStore:
         if session is None:
             raise ValueError("当前会话没有已解析文档，请重新选择文件。")
         return session
+
+    def begin_recognition(
+        self, session_id: str
+    ) -> tuple[AppSession, CancellationToken, str]:
+        """Start one current recognition job and cancel any older job."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                raise ValueError("当前会话没有已解析文档，请重新选择文件。")
+            if session.cancellation_token is not None:
+                session.cancellation_token.cancel()
+            token = CancellationToken()
+            job_id = uuid4().hex
+            session.cancellation_token = token
+            session.recognition_job_id = job_id
+            return session, token, job_id
+
+    def is_current_recognition(self, session_id: str, job_id: str) -> bool:
+        with self._lock:
+            session = self._sessions.get(session_id)
+            return session is not None and session.recognition_job_id == job_id
+
+    def commit_recognition(
+        self,
+        session_id: str,
+        job_id: str,
+        entities: list[ManagedEntity],
+    ) -> bool:
+        """Commit results only when they belong to the newest session job."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or session.recognition_job_id != job_id:
+                return False
+            session.entities = entities
+            session.cancellation_token = None
+            session.recognition_job_id = None
+            return True
+
+    def finish_recognition(self, session_id: str, job_id: str) -> bool:
+        """Clear a failed current job without disturbing a newer one."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or session.recognition_job_id != job_id:
+                return False
+            session.cancellation_token = None
+            session.recognition_job_id = None
+            return True
+
+    def cancel_recognition(self, session_id: str) -> bool:
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None:
+                raise ValueError("当前会话没有已解析文档，请重新选择文件。")
+            if session.cancellation_token is None:
+                return False
+            session.cancellation_token.cancel()
+            return True
 
     def remove(self, session_id: str) -> None:
         with self._lock:
